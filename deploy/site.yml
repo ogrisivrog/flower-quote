@@ -1,0 +1,79 @@
+---
+- name: Deploy flower quote
+  hosts: quote_server
+  gather_facts: false
+  vars:
+    image_ref: "{{ lookup('env', 'IMAGE') }}"
+    http_port: 8080
+  tasks:
+    - name: Check image tag
+      ansible.builtin.assert:
+        that:
+          - image_ref is match('^[a-z0-9._/-]+:[a-zA-Z0-9._-]+$')
+          - not image_ref.endswith(':latest')
+    - name: Look for the release locally
+      community.docker.docker_image_info:
+        name: "{{ image_ref }}"
+      register: current
+    - name: Fetch missing release
+      when: current.images | length == 0
+      block:
+        - name: Create temporary authentication directory
+          ansible.builtin.tempfile:
+            state: directory
+          register: auth
+        - name: Authenticate to GHCR
+          ansible.builtin.command:
+            argv:
+              - docker
+              - --config
+              - "{{ auth.path }}"
+              - login
+              - ghcr.io
+              - --username
+              - "{{ lookup('env', 'REGISTRY_USER') }}"
+              - --password-stdin
+            stdin: "{{ lookup('env', 'REGISTRY_TOKEN') }}"
+          no_log: true
+        - name: Pull tested image
+          ansible.builtin.command:
+            argv: [docker, --config, "{{ auth.path }}", pull, "{{ image_ref }}"]
+      always:
+        - name: Remove temporary credentials
+          ansible.builtin.file:
+            path: "{{ auth.path }}"
+            state: absent
+          when: auth.path is defined
+    - name: Start the required version
+      community.docker.docker_container:
+        name: flower-quote
+        image: "{{ image_ref }}"
+        state: started
+        pull: never
+        restart_policy: unless-stopped
+        published_ports:
+          - "127.0.0.1:{{ http_port }}:8080"
+    - name: Verify the order calculation on the server
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ http_port }}/quote?count=3&price=2000"
+        return_content: true
+        use_proxy: false
+      register: check_order
+      until: check_order.status == 200 and check_order.json.total == 6500
+      retries: 15
+      delay: 2
+    - name: Show response
+      ansible.builtin.debug:
+        var: check_order.json
+    - name: Check running container and image
+      community.docker.docker_container_info:
+        name: flower-quote
+      register: app
+      no_log: true
+    - name: Verify the deployed release
+      ansible.builtin.assert:
+        that:
+          - app.exists
+          - app.container.State.Running
+          - app.container.Config.Image == image_ref
+        success_msg: "HTTP {{ check_order.status }} | {{ image_ref }} | running"
