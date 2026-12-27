@@ -3,6 +3,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      release:
+        description: Publish to GHCR and deploy to production
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -11,10 +16,10 @@ jobs:
   verify:
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -34,7 +39,7 @@ jobs:
         env:
           IMAGE: flower-quote:test
         run: bash tests/scan.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: checks
@@ -43,10 +48,10 @@ jobs:
             target/spotbugsXml.xml
             reports/*.txt
             reports/*.json
-      - if: github.ref == 'refs/heads/main'
+      - if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.release)
         run: docker save flower-quote:test -o release.tar
-      - uses: actions/upload-artifact@v4
-        if: github.ref == 'refs/heads/main'
+      - uses: actions/upload-artifact@v6
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.release)
         with:
           name: tested-image
           path: release.tar
@@ -54,7 +59,7 @@ jobs:
 
   publish:
     needs: verify
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.release)
     runs-on: ubuntu-24.04-arm
     permissions:
       packages: write
@@ -62,10 +67,10 @@ jobs:
     outputs:
       image: ${{ steps.push.outputs.image }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: tested-image
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -89,7 +94,7 @@ jobs:
       contents: read
       packages: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - name: Install Ansible
@@ -118,7 +123,12 @@ jobs:
           printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
           trap 'rm -f ~/.ssh/deploy_key ~/.ssh/known_hosts' EXIT
           play=(ansible-playbook -i deploy/hosts.yml --private-key ~/.ssh/deploy_key deploy/site.yml)
-          "${play[@]}"
+          "${play[@]}" | tee "$RUNNER_TEMP/first.log"
           "${play[@]}" | tee "$RUNNER_TEMP/second.log"
           grep -Eq 'quote_server +: .*changed=0 +unreachable=0 +failed=0' "$RUNNER_TEMP/second.log"
-          echo 'API verified. Second run changed=0.' >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "### Deployed $IMAGE"
+            echo '~~~'
+            grep -E '^quote_server +: .*changed=|HTTP 200 .*running' "$RUNNER_TEMP"/{first,second}.log
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
